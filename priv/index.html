@@ -1,0 +1,404 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <title>ErlSpy – Online Multiplayer “The Resistance” Game Built in Erlang</title>
+    <meta name="description"
+        content="ErlSpy is a browser-based, chat-driven multiplayer adaptation of the hidden-role game The Resistance, built with Erlang’s concurrency and message-passing. Play online with friends.">
+
+    <link rel="icon" type="image/png" href="/static/favicon.png">
+    <style>
+        body {
+            font-family: sans-serif;
+            max-width: 800px;
+            margin: 20px auto;
+            padding: 0 10px;
+        }
+
+        #log {
+            border: 1px solid #ccc;
+            min-height: 50vh;
+            max-height: 65vh;
+            overflow-y: auto;
+            padding: 4px;
+            margin: 8px 0;
+            background: #fafafa;
+            font-family: monospace;
+            font-size: 14px;
+        }
+
+        .erl-title {
+                color: #A90533;
+                font-weight: bold;
+                font-family: sans-serif;
+        }
+
+        .system {
+            color: #888;
+        }
+
+        .chat-line {
+            margin: 2px 0;
+            white-space: pre-wrap;
+        }
+
+        #status {
+            margin-top: 4px;
+            font-size: 14px;
+        }
+
+        #controls {
+            margin-bottom: 8px;
+        }
+
+        #player {
+            width: 160px;
+        }
+
+        #input {
+            width: 100%;
+            box-sizing: border-box;
+        }
+
+        small.hint {
+            display: block;
+            margin-top: 4px;
+            color: #777;
+            font-size: 12px;
+        }
+    </style>
+</head>
+
+<body>
+    <h1 class="erl-title">ErlSpy</h1>
+
+    <div id="controls">
+        Player: <input id="player" value="">
+        <button id="connect">Connect</button>
+        <div id="status"></div>
+        <small class="hint">
+            Type <strong>/help</strong> for all commands.
+            Tip: <strong>/status</strong> is very useful during the game to see the current state.
+        </small>
+    </div>
+
+    <div id="log"></div>
+
+    <form id="chatForm">
+        <input id="input" autocomplete="off" placeholder="Type message or command...">
+        <button type="submit">Send</button>
+    </form>
+
+    <script>
+        let ws = null;
+        let reconnectTimer = null;
+
+        // Per-tab identity + room
+        let sessionPlayer = null;
+        let sessionRoom = null;
+        let currentRoom = null; // used by requireRoom()
+
+        const STORAGE_PLAYER = 'erlspy_player';
+        const STORAGE_ROOM = 'erlspy_room';
+
+        const logDiv = document.getElementById('log');
+        const statusDiv = document.getElementById('status');
+        const inputEl = document.getElementById('input');
+        const playerInput = document.getElementById('player');
+        const connectBtn = document.getElementById('connect');
+
+        function log(msg, cls) {
+            const div = document.createElement('div');
+            div.textContent = msg;
+            div.className = 'chat-line ' + (cls || '');
+            logDiv.appendChild(div);
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+
+        function logHelp() {
+            log(
+                "----------------------------------------------------------\n" +
+                "Commands:\n" +
+                "  /help                     - show this help\n" +
+                "  /create ROOM              - create a room\n" +
+                "  /join ROOM                - join a room\n" +
+                "  /start                    - start game in current room\n" +
+                "  /restart                  - restart finished game\n" +
+                "  /status                   - show your game status\n" +
+                "  /vote yes|no              - vote on team\n" +
+                "  /team a,b,c               - propose team\n" +
+                "  /card success|fail        - play mission card\n" +
+                "  anything else             - chat message\n" +
+                "----------------------------------------------------------",
+                "system"
+            );
+        }
+
+        function requireRoom() {
+            if (!currentRoom) {
+                log("You are not in a room. Use /join ROOM first.", "system");
+                return false;
+            }
+            return true;
+        }
+
+        function savePlayer(name) {
+            if (name) {
+                localStorage.setItem(STORAGE_PLAYER, name);
+            }
+        }
+
+        function saveRoom(room) {
+            if (room) {
+                localStorage.setItem(STORAGE_ROOM, room);
+            }
+        }
+
+        function loadFromStorage() {
+            const storedPlayer = localStorage.getItem(STORAGE_PLAYER);
+            const storedRoom = localStorage.getItem(STORAGE_ROOM);
+
+            if (storedPlayer) {
+                playerInput.value = storedPlayer;
+                sessionPlayer = storedPlayer;
+            } else {
+                playerInput.value = '';
+                sessionPlayer = null;
+            }
+
+            if (storedRoom) {
+                sessionRoom = storedRoom;
+                currentRoom = storedRoom;
+            } else {
+                sessionRoom = null;
+                currentRoom = null;
+            }
+        }
+
+        function connect(player, autoJoinFromSession) {
+            if (!player) {
+                log("Cannot connect: no player name.", "system");
+                return;
+            }
+
+            // Update per-tab identity
+            sessionPlayer = player;
+
+            // Close previous ws if still around
+            if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+                ws.close();
+            }
+
+            const proto = (location.protocol === 'https:') ? 'wss' : 'ws';
+            const url = `${proto}://${location.host}/ws?player=${encodeURIComponent(player)}`;
+
+            const socket = new WebSocket(url);
+            ws = socket; // mark as current socket
+
+            if (reconnectTimer) {
+                clearTimeout(reconnectTimer);
+                reconnectTimer = null;
+            }
+
+            socket.onopen = () => {
+                // Ignore if this socket is already "old"
+                if (ws !== socket) return;
+
+                statusDiv.textContent = 'Connected as ' + player;
+                log('[Connected]', 'system');
+
+                // Persist player name on successful connect
+                savePlayer(player);
+
+                if (autoJoinFromSession && sessionRoom) {
+                    currentRoom = sessionRoom;
+                    log(`[Auto-join] /join ${sessionRoom}`, 'system');
+                    socket.send(JSON.stringify({ type: 'join', room: sessionRoom }));
+                }
+            };
+
+            socket.onclose = () => {
+                if (ws !== socket) return;
+
+                statusDiv.textContent = 'Disconnected';
+                log('[Disconnected]', 'system');
+
+                // Auto-reconnect using per-tab session identity/room
+                if (sessionPlayer) {
+                    reconnectTimer = setTimeout(() => {
+                        log('[Reconnecting...]', 'system');
+                        connect(sessionPlayer, !!sessionRoom);
+                    }, 1000);
+                }
+            };
+
+            socket.onerror = (e) => {
+                if (ws !== socket) return;
+
+                statusDiv.textContent = 'Error';
+                log('[Error]', 'system');
+                console.error(e);
+            };
+
+            socket.onmessage = (evt) => {
+                if (ws !== socket) return;
+
+                try {
+                    const msg = JSON.parse(evt.data);
+                    switch (msg.type) {
+                        case 'chat':
+                            log(`${msg.from}: ${msg.text}`);
+                            break;
+                        case 'status':
+                            log(`----------------------------------------------------------\n[STATUS]\n${msg.text}\n----------------------------------------------------------`, 'system');
+                            break;
+                        case 'view':
+                            log(`[VIEW] ${JSON.stringify(msg.data)}`, 'system');
+                            break;
+                        case 'system':
+                            log(`[SYSTEM] ${msg.text}`, 'system');
+                            break;
+                        default:
+                            log(`[UNKNOWN] ${evt.data}`, 'system');
+                    }
+                } catch (err) {
+                    console.error('Failed to parse message', err, evt.data);
+                    log(`[BAD JSON] ${evt.data}`, 'system');
+                }
+            };
+        }
+
+        connectBtn.onclick = () => {
+            const player = playerInput.value.trim();
+            if (!player) {
+                alert('Please enter a player name.');
+                return;
+            }
+            // Manual connect: auto-join sessionRoom if present for this tab
+            connect(player, !!sessionRoom);
+        };
+
+        document.getElementById('chatForm').onsubmit = (e) => {
+            e.preventDefault();
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+            const text = inputEl.value.trim();
+            if (!text) return;
+            inputEl.value = '';
+
+            if (text === '/help') {
+                logHelp();
+                return;
+            }
+
+            // /create ROOM
+            if (text.startsWith('/create ')) {
+                const roomName = text.split(' ')[1];
+                if (roomName) {
+                    currentRoom = roomName;
+                    // do NOT save to localStorage; only when /join
+                    ws.send(JSON.stringify({ type: 'create', room: roomName }));
+                } else {
+                    log('Usage: /create ROOM', 'system');
+                }
+                return;
+            }
+
+            // /join ROOM
+            if (text.startsWith('/join ')) {
+                const roomName = text.split(' ')[1];
+                if (roomName) {
+                    currentRoom = roomName;
+                    sessionRoom = roomName;
+                    saveRoom(roomName);
+                    ws.send(JSON.stringify({ type: 'join', room: roomName }));
+                } else {
+                    log('Usage: /join ROOM', 'system');
+                }
+                return;
+            }
+
+            if (text === '/start') {
+                if (!requireRoom()) return;
+                ws.send(JSON.stringify({ type: 'start' }));
+                return;
+            }
+
+            if (text === '/restart') {
+                if (!requireRoom()) return;
+                ws.send(JSON.stringify({ type: 'restart' }));
+                return;
+            }
+
+            if (text === '/view') {
+                if (!requireRoom()) return;
+                ws.send(JSON.stringify({ type: 'view' }));
+                return;
+            }
+
+            if (text === '/status') {
+                if (!requireRoom()) return;
+                ws.send(JSON.stringify({ type: 'status' }));
+                return;
+            }
+
+            if (text.startsWith('/vote ')) {
+                if (!requireRoom()) return;
+                const v = text.split(' ')[1];
+                ws.send(JSON.stringify({ type: 'vote', vote: v }));
+                return;
+            }
+
+            if (text.startsWith('/team ')) {
+                if (!requireRoom()) return;
+                const namesStr = text.slice('/team '.length);
+                const names = namesStr.split(',').map(s => s.trim()).filter(Boolean);
+                ws.send(JSON.stringify({ type: 'team', team: names }));
+                return;
+            }
+
+            if (text.startsWith('/card ')) {
+                if (!requireRoom()) return;
+                const c = text.split(' ')[1];
+                ws.send(JSON.stringify({ type: 'card', card: c }));
+                return;
+            }
+
+            // Default: chat
+            if (!requireRoom()) return;
+            ws.send(JSON.stringify({ type: 'chat', text }));
+        };
+
+        // On page load: restore name/room and auto-connect if name exists
+        window.addEventListener('load', () => {
+            loadFromStorage();
+            if (sessionPlayer) {
+                log(`[Auto-connect] as ${sessionPlayer}`, 'system');
+                connect(sessionPlayer, !!sessionRoom);
+            }
+        });
+    </script>
+
+    <footer style="margin-top:40px; font-size:12px; color:#777; text-align:center;">
+        <p>
+            ErlSpy is a chat-based multiplayer version of <em>The Resistance</em>, created as a project for the
+            UZH “Programming Languages and Paradigms” seminar. Built with Erlang’s concurrency and
+            message-passing features.
+        </p>
+        <p>
+            Game rules:
+            <a href="https://en.wikipedia.org/wiki/The_Resistance_(game)" target="_blank">Wikipedia</a>
+        </p>
+        <p>
+            Source code:
+            <a href="https://github.com/lukasniedh/erlspy" target="_blank">GitHub</a>
+        </p>
+        <p>
+            &copy; 2025 ErlSpy Project — Licensed under the Apache License 2.0.
+        </p>
+    </footer>
+
+</body>
+
+</html>
